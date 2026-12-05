@@ -30,12 +30,14 @@ assertion policy).
 
 from __future__ import annotations
 
+import fcntl
 import json
 import logging
 import math
 import os
 import re
 import struct
+import sys
 import threading
 import time
 from collections import Counter, namedtuple
@@ -55,9 +57,11 @@ from ..custom_kernels.moe_staging import EXPERTS, MAX_BYTES, Staging
 from ..custom_kernels.moe_staging import NATIVE_AVAILABLE as STAGING_AVAILABLE
 from ..model_settings import is_qwen4_exp_model_type
 from ..scheduler import _sync_and_clear_cache
+from .moe_lookahead import attach_moe_lookahead
 
 logger = logging.getLogger(__name__)
 
+_DARWIN_F_NOCACHE = 48
 _PROJS = ("gate_proj", "up_proj", "down_proj")
 
 _PER_EXPERT_PROJ_RE = re.compile(
@@ -115,10 +119,11 @@ class CheckpointExpertStore:
     turns those bytes into an array (the calling thread's stream).
     """
 
-    def __init__(self, model_path: str | Path):
+    def __init__(self, model_path: str | Path, *, f_nocache: bool = False):
         self._staging = None
         self._specs: dict[str, tuple[Path, str, tuple[int, ...], int]] = {}
         self._fds: dict[Path, int] = {}
+        self.f_nocache = bool(f_nocache)
         model_path = Path(model_path)
         for shard in sorted(model_path.glob("*.safetensors")):
             with open(shard, "rb") as f:
@@ -137,7 +142,15 @@ class CheckpointExpertStore:
             # Opened once here, read-only and never mutated afterwards: the
             # store is fully populated before any fetch, which is what makes
             # concurrent reads against it safe without a lock.
-            self._fds[shard] = os.open(shard, os.O_RDONLY)
+            fd = os.open(shard, os.O_RDONLY)
+            if self.f_nocache and sys.platform == "darwin":
+                try:
+                    fcntl.fcntl(fd, _DARWIN_F_NOCACHE, 1)
+                except OSError as exc:
+                    logger.warning(
+                        "moe expert offload: F_NOCACHE failed on %s: %s", shard, exc
+                    )
+            self._fds[shard] = fd
 
     def __del__(self):
         for fd in self._fds.values():
@@ -570,7 +583,9 @@ class ExpertCache:
                 out[e] = self._submit(pool, e)
         return out
 
-    def _ensure_ids(self, ids, on_slow_read=None, pending=None) -> bool:
+    def _ensure_ids(
+        self, ids, on_slow_read=None, pending=None, *, on_submitted=None
+    ) -> bool:
         """:meth:`ensure` for routes already read back from the device.
 
         With ``on_slow_read`` (the decode overlap path), the call checks once,
@@ -616,6 +631,8 @@ class ExpertCache:
 
         try:
             prefetch(window)
+            if on_submitted is not None:
+                on_submitted()
             deadline = time.perf_counter() + _OVERLAP_GRACE_S
             for done, e in enumerate(misses):
                 self.misses += 1
@@ -1101,6 +1118,9 @@ def apply_moe_expert_offload(
     resident_fraction: float = 0.25,
     *,
     mtp_resident: bool = False,
+    f_nocache: bool = False,
+    lookahead_weights_path: str | Path | None = None,
+    lookahead_tau: float = 0.80,
 ) -> int:
     """Replace covered SwitchGLU instances with offloaded ones.
 
@@ -1113,6 +1133,10 @@ def apply_moe_expert_offload(
     ``omlx.patches.deepseek_v4.moe_offload``; qwen4_exp's native head under
     ``mtp.*`` is skipped by the generic traversal below). Other families
     reject the combination at validation.
+
+    ``f_nocache`` sets macOS ``F_NOCACHE`` on shard descriptors, and
+    ``lookahead_weights_path`` attaches opt-in cross-layer prefetching at
+    ``lookahead_tau``.
     """
     model_dir = _resolve_model_dir(model_path)
     if model_dir is None:
@@ -1124,7 +1148,7 @@ def apply_moe_expert_offload(
         if config_path.exists()
         else None
     )
-    store = CheckpointExpertStore(model_dir)
+    store = CheckpointExpertStore(model_dir, f_nocache=f_nocache)
     if not store:
         logger.warning("moe expert offload: no safetensors under %s", model_dir)
         return 0
@@ -1215,6 +1239,14 @@ def apply_moe_expert_offload(
             store._staging = Staging(sizes, store.read, store.to_mx)
         else:
             logger.warning("moe offload staging layout exceeds 128 MiB; using bytes")
+
+    if wrapped and lookahead_weights_path is not None:
+        attach_moe_lookahead(
+            model,
+            lookahead_weights_path,
+            tau=lookahead_tau,
+            sort_min_routes=_SORT_MIN_ROUTES,
+        )
 
     if total_bytes:
         logger.info(
